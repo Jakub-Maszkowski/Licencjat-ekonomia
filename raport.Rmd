@@ -1,0 +1,472 @@
+---
+title: "model-licencjat"
+author: "Jakub Maszkowski"
+date: "2026-05-07"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: united
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 10)
+```
+
+# 1. Przygotowanie macierzy przestrzennej
+
+```{r preparation}
+library(giscoR)
+library(sf)
+library(ggplot2)
+library(sp)
+library(spdep)
+library(RColorBrewer)
+library(classInt)
+library(spatialreg)	
+library(colorspace)
+library(dplyr)
+library(lmtest)
+library(MetBrewer)
+library(texreg)
+library(rmarkdown)
+library(splm) 
+library(plm)
+library(stargazer)
+library(psych)
+library(car)
+library(lmtest)
+library(modelsummary)
+library(GWmodel)
+library(reshape2)
+library(MASS)
+
+nuts2_eu <- gisco_get_nuts(year = "2013", resolution = "10", nuts_level = "2", epsg = "3035")
+
+eu_countries <- c("AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "EL", 
+                  "ES", "FI", "FR", "HR", "HU", "IE", "IT", "LT", "LU", 
+                  "LV", "MT", "NL", "PL", "PT", "RO", "SE", "SI", "SK")
+
+nuts2_mainland <- nuts2_eu %>% 
+  filter(CNTR_CODE %in% eu_countries) %>%
+  filter(!grepl("^FRA", NUTS_ID), NUTS_ID != "ES70", !grepl("^PT2", NUTS_ID), !grepl("^PT3", NUTS_ID))
+
+coords <- st_centroid(st_geometry(nuts2_mainland))
+dist_matrix <- st_distance(coords) 
+d_mat <- as.matrix(dist_matrix)
+d_mat <- units::drop_units(d_mat)
+D_k <- quantile(d_mat[d_mat > 0], 0.25)
+W_star <- 1 / (d_mat^2)
+W_star[d_mat > D_k] <- 0  
+diag(W_star) <- 0  
+W <- W_star / rowSums(W_star)
+W[is.na(W)] <- 0 
+listw_dist <- mat2listw(W, style = "W")
+```
+
+# 2. Dane
+
+```{r data_processing}
+data<-read.csv("dane_pelne.csv")
+data <- data %>%
+  mutate(
+    log_inflacja = asinh(inflacja),
+    log_employment_rate = log(employment_rate),
+    log_przemysl = log(udzial_przemyslu)
+  ) 
+
+
+data$y  <- data$log_growth_gdp_pc
+data$x1 <- data$log_eu_payments_per_capita
+data$x2 <- data$log_employment_rate
+data$x3 <- data$log_gdp_pc_lag
+data$x4 <- data$produktywnosc
+data$x5 <- data$log_przemysl
+data$x6 <- data$log_inflacja
+data$x7 <- data$log_gfcf_per_capita
+data$x8 <- data$log_eu_payments_percentage_gdp
+data$x9 <- data$eu_payments_gdp_lag1
+data$x10 <- data$eu_payments_gdp_lag2 
+data$x11 <- data$eu_payments_gdp_lag3
+data$x12 <- data$eu_payments_gdp_lag4
+
+
+data.pdf <- pdata.frame(data, index = c("region_code", "year"))
+
+trend_data <- aggregate(data$y, by = list(data$year), mean, na.rm = TRUE)
+plot(trend_data$Group.1, trend_data$x, type = "b", pch = 21, bg = "black", lwd = 2,
+     xlab = "Rok", ylab = "Średnie wzrost ln(GDP per capita)",
+     main = "Średni trend wzrostu ln(GDP per capita) w analizowanych regionach")
+
+```
+
+# 3. Diagnostyka modelu
+
+
+```{r diagnostics}
+eq1 <- y ~ x2 + x3 + x5 + x6  + x8
+eq2 <- y ~ x2 + x3 + x5 + x6  + x8 + x9
+eq3 <- y ~ x2 + x3 + x5 + x6  + x8 + x9 + x10
+eq4 <- y ~ x2 + x3 + x5 + x6  + x8 + x9 + x10 + x11 
+eq5 <- y ~ x2 + x3 + x5 + x6  + x8 + x9 + x10 + x11 + x12
+
+# Testy Baltagi i innych
+bsjktest(eq5, data = data.pdf, listw = listw_dist, test = "C.1")
+bsjktest(eq5, data = data.pdf, listw = listw_dist, test = "J")
+
+bsktest(eq5, data = data.pdf, listw = listw_dist, test = "LMH", standardize = TRUE)
+bsktest(eq5, data = data.pdf, listw = listw_dist, test = "LM1", standardize = TRUE)
+bsktest(eq5, data = data.pdf, listw = listw_dist, test = "LM2", standardize = TRUE)
+
+# Test Hausmana 
+phtest(plm(y ~ x2 + x3 + x5 + x6  + x8 + x9 + x10 + x11 + x12  , data = data.pdf, model = "within"),
+       plm(y ~ x2 + x3 + x5 + x6  + x8 + x9 + x10 + x11 + x12, data = data.pdf, model = "random"))
+```
+
+# 4. Modele z fixed effects
+
+
+```{r spatial_models}
+# Model 1: Spatial Lag (SAR) czy Spatial Error 
+
+
+model1 <- spml(eq1, data=data.pdf, listw=listw_dist, model="within", spatial.error="none", lag=TRUE, effect="twoways", rel.tol=2e-40)
+summary(model1)
+
+model5 <- spml(eq5, data=data.pdf, listw=listw_dist, model="within", spatial.error="none", lag=TRUE, effect="twoways", rel.tol=2e-40)
+summary(model5)
+
+
+
+data.pdf$lag_x12 <- slag(data.pdf$x12, listw_dist)
+data.pdf$lag_x11 <- slag(data.pdf$x11, listw_dist)
+data.pdf$lag_x10 <- slag(data.pdf$x10, listw_dist)
+data.pdf$lag_x9 <- slag(data.pdf$x9, listw_dist)
+data.pdf$lag_x8 <- slag(data.pdf$x8, listw_dist)
+data.pdf$lag_x2 <- slag(data.pdf$x2, listw_dist)
+data.pdf$lag_x3 <- slag(data.pdf$x3, listw_dist)
+data.pdf$lag_x5 <- slag(data.pdf$x5, listw_dist)
+data.pdf$lag_x6 <- slag(data.pdf$x6, listw_dist)
+data.pdf$lag_x7 <- slag(data.pdf$x7, listw_dist)
+
+
+eq_sdm <- y ~ x2 + x3 + x5 + x6  + x8 + x9 + x10 + x11 + x12 + 
+  lag_x2 + lag_x3 + lag_x5 + lag_x6  + lag_x8 + lag_x9 + lag_x10 + lag_x11 + lag_x12
+
+model_sdm <- spml(eq_sdm, data=data.pdf, listw=listw_dist, spatial.error="none",
+                       model="within", lag=TRUE, effect="twoways")
+
+summary(model_sdm)
+
+test_lag <- slmtest(eq_sdm, data = data.pdf, listw = listw_dist, 
+                    model = "within", test = "rlml")
+print(test_lag)
+
+test_err <- slmtest(eq_sdm, data = data.pdf, listw = listw_dist, 
+                    model = "within", test = "rlme")
+print(test_err)
+```
+
+# 5. Efekty dla modelu
+
+```{r visual_map}
+eff <- effects(model_sdm)
+
+attributes(eff)
+plot(density(eff$SETable[,1]))
+
+indi <- as.data.frame(eff$SETable)
+indi$flagged <- "not significant"
+indi$flagged[indi[,1] > 0 & indi[,4] < 0.05] <- "positive significant"
+indi$flagged[indi[,1] < 0 & indi[,4] < 0.05] <- "negative significant"
+
+nuts2_mainland$flagged <- factor(indi$flagged, 
+                                 levels=c("negative significant", "not significant", "positive significant"))
+
+ggplot() + 
+  geom_sf(data=nuts2_mainland, aes(fill=flagged), color=NA) +
+  scale_fill_manual(values=c("negative significant"="#d7191c", "not significant"="#ffffbf", "positive significant"="#2c7bb6")) +
+  theme_minimal() +
+  ggtitle("Istotność efektów indywidualnych (Spatial FE)")
+```
+
+# 6. Modele wszystkie, ich diagnostyka i wybór
+
+```{r results='asis'}
+model2 <- spml(eq2, data=data.pdf, listw=listw_dist, model="within", spatial.error="none", lag=TRUE, effect="twoways", rel.tol=2e-40)
+
+model3 <- spml(eq3, data=data.pdf, listw=listw_dist, model="within", spatial.error="none", lag=TRUE, effect="twoways", rel.tol=2e-40)
+
+model4 <- spml(eq4, data=data.pdf, listw=listw_dist, model="within", spatial.error="none", lag=TRUE, effect="twoways", rel.tol=2e-40)
+
+c1 <- coeftest(model1)
+c2 <- coeftest(model2)
+c3 <- coeftest(model3)
+c4 <- coeftest(model4)
+c5 <- coeftest(model5)
+c6 <- coeftest(model_sdm)
+
+stargazer(c1, c2, c3, c4, c5, c6,
+          type = "html",
+          title = "Wyniki regresji beta-konwergencji",
+          column.labels = c("1","2","3","4","5", "6"),
+          intercept.bottom = FALSE)
+
+summary(model1)$rsqr
+summary(model2)$rsqr
+summary(model3)$rsqr
+summary(model4)$rsqr
+summary(model5)$rsqr
+summary(model_sdm)$rsqr
+
+mojeAIC <- function(model_obj) {
+  ll <- model_obj$logLik
+  k <- length(model_obj$coefficients) + 1 
+  aic_val <- 2 * k - 2 * ll
+  
+  return(aic_val)
+}
+mojeAIC(model1)
+mojeAIC(model2)
+mojeAIC(model3)
+mojeAIC(model4)
+mojeAIC(model5)
+mojeAIC(model_sdm)
+
+fitted_values <- model_sdm$fitted.values
+reszty <- residuals(model_sdm)
+
+plot(fitted_values, reszty, 
+     main = "Fitted vs Residuals",
+     xlab = "Wartości dopasowane", 
+     ylab = "Reszty",
+     pch = 19, col = rgb(0.1, 0.2, 0.5, 0.5))
+     abline(h = 0, col = "blue", lwd = 2)
+     lines(lowess(fitted_values, reszty), col = "red", lwd = 2)
+     
+qqnorm(reszty, 
+       main = "Q-Q Plot: Model Warunkowy", 
+       col = "darkgreen", pch = 19)
+qqline(reszty, col = "red", lwd = 2)
+     
+n_total <- length(model_sdm$residuals)
+N <- length(listw_dist$neighbours) 
+T_time <- n_total / N
+id_manual <- rep(1:N, each = T_time)
+reszty_srednie <- tapply(as.numeric(model_sdm$residuals), id_manual, mean)
+moran_resid <- lm.morantest(lm(reszty_srednie ~ 1), listw = listw_dist)
+print(moran_resid)   
+
+data.pdf$reszty_modelu <- reszty
+reszty_aggr <- data.pdf %>%
+  as.data.frame() %>% 
+  group_by(region_code) %>% 
+  summarise(suma_reszt = sum(reszty_modelu, na.rm = TRUE))
+
+reszty_aggr <- reszty_aggr %>%
+  mutate(region_code = as.character(region_code))
+
+mapa_finalna <- inner_join(nuts2_mainland, reszty_aggr, by = c("NUTS_ID" = "region_code"))
+
+ggplot(mapa_finalna) +
+  geom_sf(aes(fill = suma_reszt), color = NA) +
+  scale_fill_viridis_c(option = "plasma", name = "reszty") +
+  theme_minimal() +
+  labs(title = "Gdzie model się myli? (Suma reszt po regionach)")
+
+
+ggplot(data, aes(x = log_eu_payments_percentage_gdp)) +
+  geom_histogram(aes(y = ..density..), 
+                 breaks = seq(min(data$log_eu_payments_percentage_gdp, na.rm=T), 
+                              max(data$log_eu_payments_percentage_gdp, na.rm=T), 
+                              length.out = 31),
+                 fill = "steelblue", color = "white") +
+  geom_density(col = "red", lwd = 1) + # Dodaje czerwoną linię gęstości
+  labs(title = "Histogram  linią gęstości",
+       x = "ln(eu payments / gdp)",
+       y = "Gęstość") +
+  theme_minimal()
+
+ggplot(data, aes(x = eu_payments_percentage_gdp)) +
+  geom_histogram(aes(y = ..density..), 
+                 breaks = seq(min(data$eu_payments_percentage_gdp, na.rm=T), 
+                              max(data$eu_payments_percentage_gdp, na.rm=T), 
+                              length.out = 31),
+                 fill = "steelblue", color = "white") +
+  geom_density(col = "red", lwd = 1) + # Dodaje czerwoną linię gęstości
+  labs(title = "Histogram  linią gęstości",
+       x = "eu payments / gdp",
+       y = "Gęstość") +
+  theme_minimal()
+
+
+```
+
+# 7. Analiza wpływów (Impacts)
+Interpretacja efektów bezpośrednich i pośrednich (spillover).
+
+```{r impacts_final}
+vars_main <- c("x2", "x3", "x5", "x6", "x8", "x9", "x10", "x11", "x12")
+vars_lags <- paste0("lag_", vars_main) 
+
+
+W_mat <- spdep::listw2mat(listw_dist) 
+n <- nrow(W_mat)
+I_mat <- diag(n) 
+
+rho <- 0.630301
+
+S_W <- solve(I_mat - rho * W_mat)
+
+vars_main <- c("x2", "x3", "x5", "x6", "x8", "x9", "x10", "x11", "x12")
+impacts_sdm <- data.frame(Zmienna=character(), Direct=numeric(), Indirect=numeric(), Total=numeric())
+
+for(var in vars_main) {
+  beta_val <- coef(model_sdm)[var]
+  lag_name <- paste0("lag_", var)
+  theta_val <- coef(model_sdm)[lag_name]
+  
+  M_impact <- S_W %*% (beta_val * I_mat + theta_val * W_mat)
+  
+  dir_eff <- mean(diag(M_impact))
+  tot_eff <- mean(rowSums(M_impact))
+  ind_eff <- tot_eff - dir_eff
+
+  impacts_sdm <- rbind(impacts_sdm, data.frame(Zmienna=var, 
+                                               Direct=dir_eff, 
+                                               Indirect=ind_eff, 
+                                               Total=tot_eff))
+}
+
+print(impacts_sdm)
+
+R <- 1000 
+n_vars <- 9
+rho_hat <- 0.630301
+beta_theta_hat <- coef(model_sdm)[1:18] 
+Sigma <- vcov(model_sdm) 
+
+sim_results <- array(0, dim = c(R, n_vars, 3)) 
+
+set.seed(123)
+for(r in 1:R) {
+
+  params_sim <- mvrnorm(1, mu = coef(model_sdm), Sigma = Sigma)
+  rho_sim <- params_sim["lambda"]
+
+  S_W_sim <- solve(diag(nrow(W_mat)) - rho_sim * W_mat)
+  
+  for(i in 1:n_vars) {
+    b_sim <- params_sim[vars_main[i]]
+    t_sim <- params_sim[vars_lags[i]]
+
+    M_sim <- S_W_sim %*% (b_sim * diag(nrow(W_mat)) + t_sim * W_mat)
+    
+    dir_sim <- mean(diag(M_sim))
+    tot_sim <- mean(rowSums(M_sim))
+    
+    sim_results[r, i, 1] <- dir_sim         
+    sim_results[r, i, 2] <- tot_sim - dir_sim 
+    sim_results[r, i, 3] <- tot_sim          
+  }
+}
+p_values_z <- matrix(0, nrow = n_vars, ncol = 3)
+colnames(p_values_z) <- c("p_Direct", "p_Indirect", "p_Total")
+rownames(p_values_z) <- vars_main
+
+for(i in 1:n_vars) {
+  for(j in 1:3) {
+    mean_impact <- mean(sim_results[, i, j]) 
+    sd_impact <- sd(sim_results[, i, j])     
+
+    if(sd_impact > 0) {
+      z_score <- mean_impact / sd_impact
+      p_values_z[i, j] <- 2 * (1 - pnorm(abs(z_score)))
+    } else {
+      p_values_z[i, j] <- 1 
+    }
+  }
+}
+
+print("P-value metodą Z-score:")
+print(p_values_z)
+
+ue_idx <- 5:9
+
+
+sum_direct_dist   <- rowSums(sim_results[, ue_idx, 1])
+sum_indirect_dist <- rowSums(sim_results[, ue_idx, 2])
+sum_total_dist    <- rowSums(sim_results[, ue_idx, 3])
+
+
+calc_p_value <- function(dist) {
+  p <- 2 * min(sum(dist > 0) / length(dist), sum(dist < 0) / length(dist))
+  return(p)
+}
+
+p_sum_direct   <- calc_p_value(sum_direct_dist)
+p_sum_indirect <- calc_p_value(sum_indirect_dist)
+p_sum_total    <- calc_p_value(sum_total_dist)
+
+cat("P-value dla SUMY efektów bezpośrednich (UE):", p_sum_direct, "\n")
+cat("P-value dla SUMY efektów pośrednich (UE):", p_sum_indirect, "\n")
+cat("P-value dla SUMY efektów łącznych (UE):", p_sum_total, "\n")
+```
+#GWR
+
+```{r gwr}
+data_avg <- data %>%
+  group_by(region_code) %>%
+  summarise(
+    y = sum(y, na.rm = TRUE)/16,   
+    x2 = mean(employment_rate, na.rm = TRUE), 
+    x3 = first(x3, order_by = year),
+    x5 = mean(udzial_przemyslu, na.rm = TRUE), 
+    x1 = log(sum(eu_payments_per_capita, na.rm = TRUE))/16
+  )
+
+gwr_sf <- nuts2_mainland %>%
+  inner_join(data_avg, by = c("NUTS_ID" = "region_code"))
+
+gwr_sp <- as(gwr_sf, "Spatial")
+bw_opt <- bw.gwr(y ~ x1 + x3 + x5  + x2, 
+                 data = gwr_sp, 
+                 approach = "AIC", 
+                 adaptive = TRUE)
+
+model_gwr <- gwr.basic(y ~ x1 + x3 + x5 + x2, 
+                       data = gwr_sp, 
+                       bw = bw_opt, 
+                       adaptive = TRUE)
+
+gwr_results <- st_as_sf(model_gwr$SDF)
+ggplot(gwr_results) +
+  geom_sf(aes(fill = x1), color = NA) + 
+  scale_fill_viridis_c(
+    option = "plasma", 
+    name = "Współczynnik Beta dla ln(eu_payments_per_capita)",
+    guide = guide_colorbar(title.position = "top")
+  ) +
+  theme_minimal() +
+  labs(
+    title = "Lokalny wpływ funduszy UE na wzrost regionalny (GWR)",
+    subtitle = "Zróżnicowanie geograficzne zwrotu z inwestycji unijnych",
+    caption = "Źródło: Opracowanie własne. Model GWR na średnich czasowych."
+  )
+
+ggplot(gwr_results) +
+  geom_sf(aes(fill = x3), color = NA) + 
+  scale_fill_viridis_c(
+    option = "plasma", 
+    name = "Współczynnik Beta ln(pkb_per_capita(t-1",
+    guide = guide_colorbar(title.position = "top")
+  ) +
+  theme_minimal() +
+  labs(
+    title = "Lokalna konwergencja",
+    subtitle = "Zróżnicowanie geograficzne zwrotu z inwestycji unijnych",
+    caption = "Źródło: Opracowanie własne. Model GWR na średnich czasowych."
+  )
+
+```
